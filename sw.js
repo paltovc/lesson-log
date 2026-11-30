@@ -1,24 +1,32 @@
-/* Offline support: cache the app shell. Records live in IndexedDB, not here. */
-const CACHE = 'lesson-log-v3'; // bump on every release so old files are replaced together
+/* Install a complete release, including the on-device receipt reader. */
+const PREFIX = 'lesson-log:' + self.registration.scope + ':';
+const CACHE = PREFIX + 'v4';
 const FILES = ['./', 'index.html', 'styles.css', 'db.js', 'logic.js', 'app.js', 'manifest.webmanifest',
-  'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
+  'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
+  'vendor/ocr/tesseract.min.js', 'vendor/ocr/worker.min.js',
+  'vendor/ocr/core/tesseract-core-lstm.wasm.js', 'vendor/ocr/core/tesseract-core-simd-lstm.wasm.js',
+  'vendor/ocr/lang/eng.traineddata.gz'];
 
-self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
+self.addEventListener('install', event => {
+  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(FILES.map(path =>
+    new Request(new URL(path, self.registration.scope), { cache: 'reload' })))));
 });
-self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys()
-    .then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k))))
-    .then(() => self.clients.claim()));
+self.addEventListener('activate', event => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.filter(k => (k.startsWith(PREFIX) && k !== CACHE) || k === 'lesson-log-v3')
+      .map(k => caches.delete(k)));
+    await self.clients.claim();
+  })());
 });
-/* Network first (so updates arrive), falling back to the cache when offline. */
-self.addEventListener('fetch', e => {
-  if (e.request.method !== 'GET' || new URL(e.request.url).origin !== location.origin) return;
-  e.respondWith(
-    fetch(e.request).then(res => {
-      if (res.ok) { const copy = res.clone(); caches.open(CACHE).then(c => c.put(e.request, copy)); }
-      return res;
-    }).catch(() => caches.match(e.request, { ignoreSearch: true })
-      .then(r => r || (e.request.mode === 'navigate' ? caches.match('index.html') : Response.error())))
-  );
+self.addEventListener('fetch', event => {
+  const request = event.request;
+  if (request.method !== 'GET' || !request.url.startsWith(self.registration.scope)) return;
+  event.respondWith((async () => {
+    const cache = await caches.open(CACHE);
+    const match = await cache.match(request, { ignoreSearch: true });
+    if (match) return match;
+    if (request.mode === 'navigate') return (await cache.match('index.html')) || fetch(request);
+    return fetch(request);
+  })());
 });

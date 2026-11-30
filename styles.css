@@ -105,9 +105,9 @@ button.btn.block, a.btn.block { width: 100%; }
 .btnrow { display: flex; gap: 8px; flex-wrap: wrap; }
 .btnrow > * { flex: 1; }
 
-.quick { display: flex; gap: 6px; }
+.quick { display: flex; flex-wrap: wrap; gap: 6px; }
 .quick button {
-  min-height: 40px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line);
+  min-height: 44px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line);
   background: var(--card); color: var(--text); font-size: 14px; cursor: pointer;
 }
 .quick button.on { background: var(--accent); border-color: var(--accent); color: #fff; }

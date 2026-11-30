@@ -35,9 +35,13 @@
   }
 
   /* ---------- helpers ---------- */
-  function toast(msg) {
+  function toast(msg, undo) {
     const t = $('#toast'); t.textContent = msg; t.hidden = false;
-    clearTimeout(toast._t); toast._t = setTimeout(() => { t.hidden = true; }, 2400);
+    if (undo) {
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'btn'; b.textContent = 'Undo';
+      b.onclick = () => { b.disabled = true; undo().catch(err => alert(err.message)); }; t.append(' ', b);
+    }
+    clearTimeout(toast._t); toast._t = setTimeout(() => { t.hidden = true; }, undo ? 8000 : 2400);
   }
   function money(n, s) { return L.fmtMoney(n, (s && s.currency) || 'NZD'); }
   function balancePill(s) {
@@ -57,17 +61,22 @@
   function openSheet(html, onSubmit, onReady) {
     const dlg = $('#sheet'), form = $('#sheetForm');
     form.innerHTML = html;
+    let saving = false;
     form.onsubmit = async e => {
       const btn = e.submitter;
       if (!btn || btn.value === 'cancel') return;
       e.preventDefault();
+      if (saving) return;
       const data = Object.fromEntries(new FormData(form).entries());
       data._action = btn.value;
+      saving = true;
+      btn.disabled = true;
       try {
         const keepOpen = await onSubmit(data, form);
         if (!keepOpen) dlg.close();
         render();
       } catch (err) { alert(err.message || err); }
+      finally { saving = false; btn.disabled = false; }
     };
     if (onReady) onReady(form);
     dlg.showModal();
@@ -112,6 +121,7 @@
         alert(`${s.name} already has lessons in ${s.currency}. To use another currency, add them again as a new student.`);
         return true;
       }
+      if (!d.name.trim()) { alert('Enter a student name.'); return true; }
       const obj = { ...s, id: s.id || L.uid(), name: d.name.trim(), rate: Number(d.rate), currency: d.currency,
         days: DAYS.map((_, i) => i).filter(i => d['d' + i]), note: d.note.trim(), payerNames: d.payerNames.trim() };
       await save('students', obj);
@@ -163,7 +173,7 @@
       ${pre && pre._info ? `<p class="hint" style="margin:0 0 12px">${pre._info}</p>` : ''}
       ${studentSel}
       <label class="field">Date received<input name="date" type="date" required value="${esc(p.date)}"></label>
-      <label class="field">Amount${s ? ` (${esc(s.currency)})` : ''}<input name="amount" type="number" inputmode="decimal" step="0.01" min="0.01" required value="${esc(p.amount)}"></label>
+      <label class="field"><span id="amountLabel">Amount${s ? ` (${esc(s.currency)})` : ''}</span><input name="amount" type="number" inputmode="decimal" step="0.01" min="0.01" required value="${esc(p.amount)}"></label>
       <label class="check"><input type="checkbox" name="confirmed" ${p.confirmed !== false ? 'checked' : ''}> I've checked it arrived in my account</label>
       <p class="hint">If not ticked, it shows as "to confirm" and isn't taken off the balance yet.</p>
       <label class="field">How<select name="method">
@@ -183,6 +193,17 @@
         method: d.method, note: d.note.trim(), confirmed: !!d.confirmed });
       await setMeta('lastMethod', d.method);
       toast('Payment saved');
+    }, form => {
+      if (!pre) return;
+      const update = () => {
+        const st = student(form.elements.sid.value);
+        form.querySelector('#amountLabel').textContent = st ? `Amount to apply (${st.currency})` : 'Choose a student to enter the amount';
+        const amount = form.elements.amount;
+        amount.disabled = !st;
+        amount.value = st && pre.receiptCurrency === st.currency ? pre.receiptAmount ?? '' : '';
+      };
+      form.elements.sid.onchange = update;
+      update();
     });
   }
 
@@ -196,22 +217,31 @@
   }
 
   /* ---------- quick logging ---------- */
+  const quickInFlight = new Set();
   async function quickLog(s, date, status) {
+    const key = s.id + '|' + date;
+    if (quickInFlight.has(key)) return;
     const existing = state.lessons.find(l => l.studentId === s.id && l.date === date);
-    const charged = !!(L.STATUS[status] || {}).charged;
-    if (existing) {
-      if (existing.status === status) { lessonForm(s, existing); return; } // edit instead of silently deleting
-      await save('lessons', { ...existing, status, charged });
-    } else {
-      await save('lessons', { id: L.uid(), studentId: s.id, date, status, charged, price: s.rate, note: '' });
-    }
-    toast(`${s.name}: ${L.STATUS[status].label}`);
-    render();
+    if (existing && existing.status === status) { lessonForm(s, existing); return; }
+    quickInFlight.add(key);
+    try {
+      const now = Date.now();
+      const change = await DB.quickLesson({ id: L.uid(), studentId: s.id, date, status, charged: L.STATUS[status].charged,
+        price: s.rate, note: '', createdAt: now, updatedAt: now });
+      await load(); render(); askPersist();
+      if (!change) return;
+      const fee = change.after.charged ? money(change.after.price, s) + ' charged' : 'No charge';
+      toast(s.name + ' · ' + fee, async () => {
+        const undone = await DB.undoQuick(change);
+        await load(); render(); toast(undone ? 'Lesson change undone' : 'This lesson has since changed. Open it to edit.');
+      });
+    } catch (err) { alert(err.message || 'Could not save this lesson.'); }
+    finally { quickInFlight.delete(key); }
   }
   function quickButtons(s, date) {
     const l = state.lessons.find(x => x.studentId === s.id && x.date === date);
     const b = (st, label) => `<button data-q="${st}" data-s="${s.id}" data-d="${date}" class="${l && l.status === st ? 'on' : ''}">${label}</button>`;
-    return `<div class="quick">${b('held', '✓ Held')}${b('student_missed', 'Missed')}${b('teacher_cancelled', 'I cancelled')}</div>`;
+    return `<div class="quick">${b('held', 'Lesson held')}${b('student_missed', 'Student missed')}${b('teacher_cancelled', 'I cancelled')}</div>`;
   }
 
   /* ---------- views ---------- */
@@ -310,7 +340,7 @@
       const c = led.coverage[l.id];
       const pay = !l.charged ? '<span class="pill grey">Not charged</span>'
         : c.state === 'paid' ? `<span class="pill ok">Paid${c.paidOn ? ' ' + esc(L.fmtDate(c.paidOn, { day: 'numeric', month: 'short' })) : ''}</span>`
-        : c.state === 'part' ? `<span class="pill warn">Part paid</span>` : `<span class="pill warn">Unpaid</span>`;
+        : c.state === 'part' ? `<span class="pill warn">${esc(money(c.missing, s))} left</span>` : `<span class="pill warn">Unpaid</span>`;
       return `<li class="tap" data-lesson="${l.id}"><div class="row"><span class="grow">${esc(L.fmtDate(l.date))}</span>${statusPill(l)}</div>
         <div class="row small" style="margin-top:4px"><span class="grow muted">${l.charged ? money(l.price, s) : ''}${l.note ? ' · ' + esc(l.note) : ''}</span>${pay}</div></li>`;
     }).join('')}</ul>`;
@@ -330,8 +360,8 @@
     const lb = state.meta.lastBackup;
     return `
       <div class="card"><h2>Backup</h2>
-        <p class="muted small">Your records are saved only on this phone. Save a backup now and then (to Files, iCloud Drive, email or WhatsApp to yourself).</p>
-        <p class="small">Last backup: <b>${lb ? esc(L.fmtDate(lb.slice(0, 10), { day: 'numeric', month: 'short', year: 'numeric' })) : 'never'}</b></p>
+        <p class="muted small">For a local backup, choose Save to Files → On My iPhone. Keep the JSON file to restore your records.</p>
+        <p class="small">Last backup export: <b>${lb ? esc(new Date(lb).toLocaleDateString('en-NZ', { day: 'numeric', month: 'short', year: 'numeric' })) : 'never'}</b></p>
         <div class="btnrow"><button class="btn primary" data-act="backup">Save backup</button><button class="btn" data-act="restore">Restore</button></div>
       </div>
       <div class="card"><h2>Import</h2>
@@ -386,15 +416,18 @@
     const f = await pickFile('.json,application/json'); if (!f) return;
     let parsed;
     try { parsed = JSON.parse(await f.text()); } catch (e) { alert('That file is not a Lesson Log backup.'); return; }
-    if (!parsed || parsed.app !== 'lesson-log' || !parsed.data) { alert('That file is not a Lesson Log backup.'); return; }
+    const problem = L.validateBackup(parsed);
+    if (problem) { alert(problem + ' Your current records are safe.'); return; }
     const d = parsed.data;
-    const ok = ['students', 'lessons', 'payments'].every(k => Array.isArray(d[k]) && d[k].every(o => o && typeof o.id === 'string'))
-      && d.lessons.every(l => /^\d{4}-\d{2}-\d{2}$/.test(l.date) && typeof l.studentId === 'string')
-      && d.payments.every(p => /^\d{4}-\d{2}-\d{2}$/.test(p.date) && Number.isFinite(Number(p.amount)))
-      && (d.meta === undefined || Array.isArray(d.meta));
-    if (!ok) { alert('This backup file is incomplete or damaged. Nothing was changed.'); return; }
-    if (!confirm(`Restore backup from ${parsed.savedAt ? parsed.savedAt.slice(0, 10) : 'unknown date'}?\n${(d.students || []).length} students, ${(d.lessons || []).length} lessons, ${(d.payments || []).length} payments.\n\nThis replaces what is on this phone now.`)) return;
-    await DB.replaceAll(d); await load(); toast('Backup restored'); go('students');
+    const counts = x => `${x.students.length} students, ${x.lessons.length} lessons, ${x.payments.length} payments`;
+    openSheet(`<h2>Restore backup?</h2>
+      <p><b>On this iPhone now</b><br>${counts(state)}</p>
+      <p><b>In this backup</b><br>${counts(d)}</p>
+      <p>Restoring replaces all current records.</p>
+      <button type="button" class="btn block" id="beforeRestore">Save current backup</button>
+      <div class="btnrow">${cancelBtn}<button class="btn danger" value="restore">Replace with backup</button></div>`, async () => {
+      await DB.replaceAll(d); await load(); toast('Backup restored'); go('students');
+    }, form => { form.querySelector('#beforeRestore').onclick = () => doBackup().catch(err => alert(err.message)); });
   }
   async function doExportCsv() {
     const rows = [['Student', 'Type', 'Date', 'Status', 'Charged', 'Amount', 'Currency', 'Paid on', 'Method', 'Note']];
@@ -411,34 +444,72 @@
     await shareOrDownload(`lesson-log-${L.todayISO()}.csv`, L.toCSV(rows), 'text/csv');
   }
 
+  function pickImport(title, accept, next) {
+    if (!state.students.length) { alert('Add a student first.'); return; }
+    openSheet(`<h2>${esc(title)}</h2><label class="field">Student<select name="sid" required>
+      <option value="">Choose student</option>${state.students.map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}</select></label>
+      <label class="field">File<input type="file" name="source" accept="${accept}" required></label>
+      <div class="btnrow">${cancelBtn}<button class="btn primary" value="review">Next</button></div>`, (d, form) => {
+      const file = form.elements.source.files[0], s = student(d.sid);
+      if (!file || !s) return true;
+      setTimeout(() => next(s, file).catch(err => alert(err.message)), 0);
+    });
+  }
   function importSheet() {
-    pickStudent('Import timesheet for…', async s => {
-      const f = await pickFile('.csv,text/csv,text/plain'); if (!f) return;
-      const res = L.parseTimesheet(await readFileText(f));
-      if (!res.lessons.length) { alert('No lesson dates found. The first column should be the lesson date (day/month/year).'); return; }
-      // Lessons already on this phone for that date are skipped (and repeated rows in the file count once).
-      const have = new Set(state.lessons.filter(l => l.studentId === s.id).map(l => l.date));
-      const newL = res.lessons.filter(l => !have.has(l.date) && have.add(l.date));
-      const havePay = new Set(state.payments.filter(p => p.studentId === s.id).map(p => p.date + '|' + p.amount));
-      const newP = res.payments.filter(p => !havePay.has(p.date + '|' + p.amount));
-      const total = newP.reduce((a, p) => a + p.amount, 0);
-      const notes = [];
-      if (res.lessons.length - newL.length) notes.push(`${res.lessons.length - newL.length} lessons already here were skipped.`);
-      if (res.payments.length - newP.length) notes.push(`${res.payments.length - newP.length} payments already here were skipped.`);
-      if (res.skipped) notes.push(`${res.skipped} rows had no readable date and were ignored.`);
-      if (res.badAmounts) notes.push(`${res.badAmounts} amounts couldn't be read and were ignored: check them by hand.`);
-      if (!confirm(`Import for ${s.name}:\n• ${newL.length} lessons (held, ${money(s.rate, s)} each)\n• ${newP.length} payments (${money(total, s)})\nDates read as day/month/year.${notes.length ? '\n\n' + notes.join('\n') : ''}`)) return;
-      const now = Date.now();
-      await DB.batch({ put: {
-        lessons: newL.map((l, i) => ({ id: L.uid(), studentId: s.id, date: l.date, status: 'held', charged: true, price: s.rate, note: 'imported', createdAt: now + i, updatedAt: now })),
-        payments: newP.map((p, i) => ({ id: L.uid(), studentId: s.id, date: p.date, amount: p.amount, method: 'Bank transfer', note: 'imported', createdAt: now + i, updatedAt: now })) } });
-      await load(); askPersist(); toast('Imported'); state.studentId = s.id; go('student');
+    pickImport('Import a timesheet', '.csv,text/csv,text/plain', async (s, file) => {
+      try {
+        const res = L.parseTimesheet(await readFileText(file));
+        if (!res.lessons.length && !res.issues.length) { alert('No lesson dates found. Use day/month/year.'); return; }
+        const existing = state.payments.filter(p => p.studentId === s.id);
+        const groups = new Map();
+        for (const p of res.payments) {
+          const key = p.date + '|' + p.amount;
+          if (!groups.has(key)) groups.set(key, { ...p, rows: 0, existing: existing.filter(q => q.date === p.date && Number(q.amount) === p.amount).length });
+          groups.get(key).rows++;
+        }
+        const transfers = [...groups.values()];
+        const issueFields = res.issues.map((x, i) => `<label class="field">Row ${x.row} · ${esc(L.fmtDate(x.date))} · unclear payment
+          <select name="issue${i}" required><option value="">Choose how to handle this row</option>
+          <option value="skip">Skip this row for now</option><option value="lesson">Add lesson only — payment handled separately</option></select></label>`).join('');
+        const transferFields = transfers.map((x, i) => {
+          if (x.rows === 1 && !x.existing) return '';
+          const max = x.rows;
+          return `<label class="field">${esc(L.fmtDate(x.date))} · ${esc(money(x.amount, s))} · ${x.rows} CSV row(s), ${x.existing} matching on phone
+            <select name="pay${i}" required>${!x.existing ? '<option value="">How many separate transfers should be added?</option>' : ''}
+            ${Array.from({ length: max + 1 }, (_, n) => `<option value="${n}">${n ? 'Add ' + n + (n === 1 ? ' transfer' : ' separate transfers') : 'Add none'}</option>`).join('')}</select></label>`;
+        }).join('');
+        openSheet(`<h2>Review timesheet · ${esc(s.name)}</h2><p>Dates use day/month/year. New lessons are charged at ${esc(money(s.rate, s))} each.</p>
+          ${res.skipped ? `<p>${res.skipped} row(s) have no readable lesson date and will be skipped.</p>` : ''}
+          ${issueFields}${transferFields}<div class="btnrow">${cancelBtn}<button class="btn primary" value="review">Review totals</button></div>`,
+          async d => {
+            await load();
+            const dates = new Set(state.lessons.filter(l => l.studentId === s.id).map(l => l.date));
+            const chosen = res.lessons.concat(res.issues.filter((_, i) => d['issue' + i] === 'lesson'));
+            const now = Date.now(), lessons = [], payments = [];
+            for (const { date } of chosen) {
+              if (dates.has(date)) continue;
+              dates.add(date);
+              lessons.push({ id: L.uid(), studentId: s.id, date, status: 'held', charged: true, price: s.rate, note: 'imported', createdAt: now + lessons.length });
+            }
+            for (const [i, x] of transfers.entries()) {
+              const matches = state.payments.filter(p => p.studentId === s.id && p.date === x.date && Number(p.amount) === x.amount);
+              if (matches.length !== x.existing) { alert('Payments changed while reviewing. Open the timesheet again.'); return; }
+              const n = Number(d['pay' + i] ?? 1);
+              for (let j = 0; j < n; j++) payments.push({ id: L.uid(), studentId: s.id, date: x.date, amount: x.amount,
+                confirmed: true, method: 'Bank transfer', note: 'imported', createdAt: now + payments.length });
+            }
+            const next = L.ledger(s, state.lessons.concat(lessons), state.payments.concat(payments));
+            const balance = money(Math.abs(next.balance), s) + (next.balance < 0 ? ' in credit' : ' due');
+            if (!confirm(`Import for ${s.name}?\n${lessons.length} new lessons · ${payments.length} new payments\nBalance after import: ${balance}`)) return true;
+            await DB.importRecords(s.id, lessons, payments, transfers);
+            await load(); askPersist(); state.studentId = s.id; go('student'); toast('Timesheet imported');
+          });
+      } catch (err) { alert(err.message || 'The timesheet could not be read.'); }
     });
   }
 
   function importChat() {
-    pickStudent('Import WhatsApp chat for…', async s => {
-      const f = await pickFile('.txt,text/plain'); if (!f) return;
+    pickImport('Import a WhatsApp chat', '.txt,text/plain', async (s, f) => {
       let res;
       try { lastChatText = await readFileText(f); res = L.parseWhatsApp(lastChatText); } catch (e) { alert(e.message); return; }
       if (!res.days.length) { alert("Couldn't read that chat. Export it from WhatsApp with \"Without media\" and choose the .txt file."); return; }
@@ -449,12 +520,11 @@
     const have = new Set(state.lessons.filter(l => l.studentId === s.id).map(l => l.date));
     const days = res.days.filter(d => !have.has(d.date));
     const item = d => {
-      const pre = d.link && !d.doubt;
-      const why = d.link ? (d.doubt ? 'link sent, but someone may have cancelled' : 'lesson link sent')
+      const why = d.link ? (d.doubt ? 'Check the date or cancellation' : 'Lesson link in chat')
         : `${d.messages} message${d.messages === 1 ? '' : 's'}`;
-      return `<li><input type="checkbox" name="k_${d.date}" ${pre ? 'checked' : ''} id="k_${d.date}">
+      return `<li><input type="checkbox" name="k_${d.date}" id="k_${d.date}">
         <label for="k_${d.date}" class="grow">${esc(L.fmtDate(d.date, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }))}
-        <br><span class="muted small">${esc(why)}</span></label></li>`;
+        <br><span class="muted small">${esc(why)}</span>${d.evidence.length ? `<br><small>${d.evidence.map(esc).join('<br>')}</small>` : ''}</label></li>`;
     };
     const linkDays = days.filter(d => d.link), otherDays = days.filter(d => !d.link);
     const items = (linkDays.length ? linkDays.map(item).join('') : '<li class="muted">No lesson links found in new days.</li>');
@@ -462,7 +532,9 @@
       <ul class="list import-list">${otherDays.map(item).join('')}</ul></details>` : '';
     openSheet(`
       <h2>Which days had a lesson?</h2>
-      <p class="hint" style="margin:0 0 8px">Ticked: days you sent a lesson link. Check each one and untick lessons that didn't happen. Dates read as ${res.order === 'MDY' ? 'month/day' : 'day/month'}.</p>
+      <label class="field">Your name in this chat<select id="chatSender"><option value="">Select days myself</option>
+        ${[...new Set(linkDays.flatMap(d => d.linkSenders))].map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('')}</select></label>
+      <p class="hint" style="margin:0 0 8px">Choose your name to tick days when you sent a link. Review them before adding charges. Dates read as ${res.order === 'MDY' ? 'month/day' : 'day/month'}.</p>
       <label class="check"><input type="checkbox" name="swap"> Dates look wrong? Read them as ${res.order === 'MDY' ? 'day/month' : 'month/day'}</label>
       ${days.length ? `<ul class="list import-list">${items}</ul>${others}` : '<p class="muted">Every day in this chat is already logged.</p>'}
       <div class="btnrow" style="margin-top:12px">${cancelBtn}<button class="btn primary" value="save">Add ticked lessons</button></div>
@@ -470,8 +542,13 @@
       if (d.swap) { setTimeout(() => showChatDays(s, { ...L.parseWhatsApp(lastChatText, res.order === 'MDY' ? 'DMY' : 'MDY'), detected: 'manual' }), 50); return; }
       const picked = Object.keys(d).filter(k => k.startsWith('k_')).map(k => k.slice(2));
       const now = Date.now();
-      await DB.batch({ put: { lessons: picked.map((date, i) => ({ id: L.uid(), studentId: s.id, date, status: 'held', charged: true, price: s.rate, note: 'from WhatsApp', createdAt: now + i, updatedAt: now })) } });
+      const lessons = picked.map((date, i) => ({ id: L.uid(), studentId: s.id, date, status: 'held', charged: true, price: s.rate, note: 'from WhatsApp', createdAt: now + i, updatedAt: now }));
+      await DB.importRecords(s.id, lessons, []);
       await load(); askPersist(); toast(`${picked.length} lessons added`); state.studentId = s.id; go('student');
+    }, form => {
+      form.querySelector('#chatSender').onchange = e => {
+        for (const d of linkDays) form.elements['k_' + d.date].checked = !d.doubt && d.linkSenders.includes(e.target.value);
+      };
     });
   }
 
@@ -560,8 +637,10 @@
       const txt = (d.txt || '').trim();
       if (!txt) { alert('Paste the receipt text or choose a screenshot first.'); return true; }
       const r = L.parseReceipt(txt, state.students);
-      const s = r.studentId ? student(r.studentId) : (preset || null);
+      const mismatch = preset && r.studentId && preset.id !== r.studentId;
+      const s = r.candidates.length > 1 || mismatch ? null : r.studentId ? student(r.studentId) : (preset || null);
       const info = [];
+      if (mismatch) info.push(`You opened ${esc(preset.name)}’s record. The receipt matches a different student. Choose who should receive this payment.`);
       if (r.studentId) info.push(`Recognised <b>${esc(student(r.studentId).name)}</b> (found “${esc(r.matched)}”). Check it's right.`);
       else if (r.candidates.length > 1) info.push(`⚠️ More than one student matches (${r.candidates.map(id => esc(student(id).name)).join(', ')}): choose who paid.`);
       else info.push(`Couldn't tell who paid${preset ? `, so it's set to ${esc(preset.name)}` : ''}: check the student. Tip: add their bank name to the student's “Pays from”.`);
@@ -569,7 +648,8 @@
       else if (!r.amount) info.push('No amount found: type it in.');
       if (!r.date) info.push('No date found: enter the date you received it.');
       if (r.currency && s && r.currency !== s.currency) info.push(`⚠️ The receipt looks like ${r.currency} but ${esc(s.name)} pays in ${esc(s.currency)}. Enter the amount in ${esc(s.currency)}.`);
-      setTimeout(() => paymentForm(s, null, { _info: info.join('<br>'), amount: r.amount || '', date: r.date || '',
+      if (r.amount != null) info.push(`Receipt amount: <b>${esc(r.currency || 'currency unclear')} ${esc(r.amount)}</b>. Enter the amount credited in the student's currency.`);
+      setTimeout(() => paymentForm(s, null, { _info: info.join('<br>'), receiptAmount: r.amount, receiptCurrency: r.currency, amount: '', date: r.date || '',
         confirmed: false, note: 'from receipt', method: r.currency === 'BRL' ? 'Pix' : (state.meta.lastMethod || 'Bank transfer') }), 50);
     }, form => {
       form.querySelector('#pickImg').onclick = async () => {
@@ -587,10 +667,14 @@
 
   async function shareSummary(s) {
     const text = L.summaryText(s, L.ledger(s, state.lessons, state.payments));
-    if (navigator.share) {
-      try { await navigator.share({ text }); return; } catch (e) { if (e.name === 'AbortError') return; }
-    }
-    window.open('https://wa.me/?text=' + encodeURIComponent(text), '_blank');
+    openSheet(`<h2>Summary for ${esc(s.name)}</h2><p style="white-space:pre-line">${esc(text)}</p>
+      <div class="btnrow">${cancelBtn}<button class="btn primary" value="share">Share summary</button></div>`, async () => {
+      if (navigator.share) {
+        try { await navigator.share({ text }); } catch (err) { if (err.name !== 'AbortError') throw err; }
+      } else {
+        await navigator.clipboard.writeText(text); toast('Summary copied. Paste it into the student’s chat.');
+      }
+    });
   }
 
   /* ---------- banner ---------- */
@@ -632,7 +716,14 @@
     if (t.hasAttribute('data-close')) return $('#sheet').close();
     if (t.dataset.confirm) {
       const p = state.payments.find(x => x.id === t.dataset.confirm);
-      if (p) { await save('payments', { ...p, confirmed: true }); toast('Payment confirmed'); render(); }
+      if (p && p.confirmed === false) {
+        const st = student(p.studentId);
+        openSheet(`<h2>Confirm payment</h2><p>${esc(st.name)} · ${esc(money(p.amount, st))} ${esc(st.currency)}</p>
+          <label class="field">Date received in your account<input type="date" name="date" required value="${esc(p.date)}"></label>
+          <div class="btnrow">${cancelBtn}<button class="btn primary" value="confirm">Confirm received</button></div>`, async d => {
+          await save('payments', { ...p, confirmed: true, date: d.date }); toast('Payment confirmed');
+        });
+      }
       return;
     }
     const s = state.studentId && student(state.studentId);
@@ -668,6 +759,14 @@
       return;
     }
     render();
+    const refresh = () => { if (!document.hidden) load().then(render).catch(() => toast('Could not refresh records.')); };
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('pageshow', refresh);
+    let lastDay = L.todayISO();
+    setInterval(() => {
+      const day = L.todayISO();
+      if (day !== lastDay) { lastDay = day; refresh(); }
+    }, 30000);
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   })();
 })();

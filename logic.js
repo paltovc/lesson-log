@@ -83,7 +83,11 @@
     const lines = [`Hi ${student.name}! Here's your lesson summary 😊`, ''];
     if (L.unpaid.length) {
       lines.push(`Lessons not paid yet (${L.unpaid.length}):`);
-      lines.push(L.unpaid.map(l => fmtDate(l.date, { day: 'numeric', month: 'short' })).join(', '));
+      for (const l of L.unpaid) {
+        const c = L.coverage[l.id];
+        const due = c.state === 'part' ? c.missing : l.price;
+        lines.push(`${fmtDate(l.date)} — ${fmtMoney(due, cur)} ${cur} left`);
+      }
       lines.push('');
     }
     if (L.lastPayment) lines.push(`Last payment: ${fmtMoney(L.lastPayment.amount, cur)} on ${fmtDate(L.lastPayment.date, { day: 'numeric', month: 'short' })}`);
@@ -123,25 +127,35 @@
      a row with an Amount records a payment made on "Date paid". */
   function parseTimesheet(text, order = 'DMY') {
     const rows = parseCSV(text);
-    if (!rows.length) return { lessons: [], payments: [], skipped: 0 };
+    if (!rows.length) return { lessons: [], payments: [], issues: [], skipped: 0 };
     const head = rows[0].map(h => h.trim().toLowerCase());
     const hasHead = head.includes('date');
+    if (hasHead && head.includes('student') && head.includes('type')) {
+      throw new Error('This is a Lesson Log report. Choose the original timesheet, or restore a JSON backup.');
+    }
     const iDate = hasHead ? head.indexOf('date') : 0;
+    const iPaid = hasHead ? head.indexOf('paid') : 1;
     const iPaidOn = hasHead ? head.findIndex(h => h.includes('date paid') || h === 'paid on') : 2;
     const iAmt = hasHead ? head.findIndex(h => h === 'amount') : 3;
-    const lessons = [], payments = []; let skipped = 0, badAmounts = 0;
-    for (const r of rows.slice(hasHead ? 1 : 0)) {
+    const lessons = [], payments = [], issues = []; let skipped = 0;
+    for (const [i, r] of rows.entries()) {
+      if (hasHead && i === 0) continue;
       const d = parseDate(r[iDate], order);
       if (!d) { skipped++; continue; }
-      lessons.push({ date: d });
       const rawAmt = iAmt >= 0 ? String(r[iAmt] || '').trim() : '';
-      if (!rawAmt) continue;
       const amt = parseAmount(rawAmt);
       const paidOn = iPaidOn >= 0 ? parseDate(r[iPaidOn], order) : null;
-      if (amt > 0 && paidOn) payments.push({ date: paidOn, amount: amt });
-      else badAmounts++;
+      const flag = String(r[iPaid] || '').trim().toLowerCase();
+      const unpaid = /^(no|n|false|0|unpaid|not paid)$/.test(flag);
+      if (rawAmt && Number.isFinite(amt) && amt > 0 && paidOn && !unpaid) {
+        payments.push({ date: paidOn, amount: amt });
+      } else if (rawAmt || (r[iPaidOn] || '').trim() || (flag && !unpaid)) {
+        issues.push({ row: i + 1, date: d });
+        continue;
+      }
+      lessons.push({ date: d });
     }
-    return { lessons, payments, skipped, badAmounts };
+    return { lessons, payments, skipped, issues };
   }
 
   /* "150", "$1,234.50", "1.234,50", "25,50" → number; NaN if unclear. */
@@ -195,10 +209,10 @@
     let m;
     while ((m = re.exec(t))) {
       const sym = (m[1] || m[4] || '').toUpperCase();
-      const val = Math.abs(parseAmount(m[2] || m[3]));
+      const val = parseAmount(m[2] || m[3]);
       if (!(val > 0) || val > 1e7) continue;
       const currency = /R\$|BRL|REAIS/.test(sym) ? 'BRL' : /US/.test(sym) ? 'USD' : /^A|AUD/.test(sym) ? 'AUD' : /CLP/.test(sym) ? 'CLP' : /NZ/.test(sym) ? 'NZD' : null;
-      if (!amounts.some(a => a.amount === val)) amounts.push({ amount: val, currency });
+      if (!amounts.some(a => a.amount === val && a.currency === currency)) amounts.push({ amount: val, currency });
     }
     // Dates: 30/11/2026, 13 Jun 2026, Sat 13 Jun 2026, Jun 13, 2026, 13 de junho de 2026
     let date = null;
@@ -237,7 +251,11 @@
     const uniqKeyed = [...new Set(keyed)];
     if (uniqKeyed.length === 1) amount = uniqKeyed[0];
     else if (amounts.length === 1) amount = amounts[0].amount;
-    if (amount != null) { const a = amounts.find(x => x.amount === amount); currency = a ? a.currency : null; }
+    if (amount != null) {
+      const matching = amounts.filter(x => x.amount === amount);
+      if (matching.length === 1) currency = matching[0].currency;
+      else amount = null;
+    }
     return { amounts, amount, currency, date,
       studentId: one ? one[0] : null, matched: one ? one[1] : null, candidates: [...hits.keys()] };
   }
@@ -269,15 +287,18 @@
       const iso = isoDate(y, mo, d);
       if (!iso) continue;
       if (/end-to-end encrypted|security code|is a contact/i.test(r.msg)) continue;
-      const day = days.get(iso) || { date: iso, messages: 0, link: false, doubt: false, people: new Set() };
+      const day = days.get(iso) || { date: iso, messages: 0, link: false, doubt: false, people: new Set(), linkSenders: new Set(), evidence: [] };
       day.messages++;
       day.people.add(r.who);
-      if (LINK_RE.test(r.msg)) day.link = true;
-      if (CANCEL_RE.test(r.msg)) day.doubt = true;
+      const link = LINK_RE.test(r.msg);
+      const uncertain = CANCEL_RE.test(r.msg) || /\b(tomorrow|next week|amanhã|amanha|mañana|semana que vem)\b/iu.test(r.msg);
+      if (link) { day.link = true; day.linkSenders.add(r.who); }
+      if (uncertain) day.doubt = true;
+      if (link || uncertain) day.evidence.push(r.who + ': ' + r.msg.slice(0, 160));
       days.set(iso, day);
     }
     const list = [...days.values()].sort((a, b) => a.date.localeCompare(b.date))
-      .map(d => ({ date: d.date, messages: d.messages, link: d.link, doubt: d.doubt, people: d.people.size }));
+      .map(d => ({ ...d, people: d.people.size, linkSenders: [...d.linkSenders] }));
     return { days: list, order: use, detected, lines: raw.length };
   }
 
@@ -285,8 +306,44 @@
     return (Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
   }
 
+  function validateBackup(file) {
+    if (!file || file.app !== 'lesson-log' || !file.data) return 'Choose a Lesson Log JSON backup.';
+    if (file.version !== 1) return 'This backup version is not supported.';
+    const d = file.data;
+    for (const name of ['students', 'lessons', 'payments', 'meta']) {
+      if (name === 'meta' && d.meta === undefined) continue;
+      if (!Array.isArray(d[name])) return `Missing or invalid ${name} list.`;
+      const ids = new Set();
+      for (const r of d[name]) {
+        if (!r || typeof r.id !== 'string' || !/^[a-zA-Z0-9_.:-]+$/.test(r.id) || ids.has(r.id))
+          return `Invalid or repeated ID in ${name}.`;
+        ids.add(r.id);
+      }
+    }
+    const money = n => (typeof n === 'number' || (typeof n === 'string' && n.trim() !== '')) && Number.isFinite(Number(n)) && Number(n) >= 0;
+    const validDate = s => typeof s === 'string' && parseDate(s) === s;
+    const students = new Set(d.students.map(s => s.id));
+    for (const s of d.students) {
+      if (typeof s.name !== 'string' || !s.name.trim() || !money(s.rate) || !/^[A-Z]{3}$/.test(s.currency) ||
+          !Array.isArray(s.days) || !s.days.every(i => Number.isInteger(i) && i >= 0 && i <= 6)) return 'A student has invalid details.';
+    }
+    for (const l of d.lessons) {
+      if (!students.has(l.studentId)) return 'A lesson has no matching student.';
+      if (!validDate(l.date) || !Object.hasOwn(STATUS, l.status) || typeof l.charged !== 'boolean' || !money(l.price))
+        return 'A lesson has an invalid date, status or price.';
+    }
+    for (const p of d.payments) {
+      if (!students.has(p.studentId)) return 'A payment has no matching student.';
+      if (!validDate(p.date) || !money(p.amount) || Number(p.amount) <= 0 ||
+          (p.confirmed !== undefined && typeof p.confirmed !== 'boolean')) return 'A payment has an invalid date, status or amount.';
+    }
+    const lastBackup = (d.meta || []).find(m => m.id === 'lastBackup');
+    if (lastBackup && (typeof lastBackup.value !== 'string' || !Number.isFinite(Date.parse(lastBackup.value)))) return 'Invalid last backup date.';
+    return '';
+  }
+
   const api = { parseDate, isoDate, todayISO, weekday, fmtDate, fmtMoney, STATUS, ledger, summaryText,
-    parseCSV, toCSV, parseTimesheet, parseAmount, parseReceipt, parseWhatsApp, uid };
+    parseCSV, toCSV, parseTimesheet, parseAmount, parseReceipt, parseWhatsApp, validateBackup, uid };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.Logic = api;
 })(this);
