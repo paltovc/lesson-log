@@ -21,10 +21,15 @@ const DB = (() => {
     return dbp;
   }
 
+  function transaction(db, stores, mode) {
+    if (mode === 'readwrite' && stores !== 'meta') Access.requireEdit();
+    return db.transaction(stores, mode);
+  }
+
   async function tx(store, mode, fn) {
     const db = await open();
     return new Promise((resolve, reject) => {
-      const t = db.transaction(store, mode);
+      const t = transaction(db, store, mode);
       const s = t.objectStore(store);
       let result;
       Promise.resolve(fn(s)).then(r => { result = r; });
@@ -48,7 +53,7 @@ const DB = (() => {
   async function changeLesson(read, change) {
     const db = await open();
     return new Promise((resolve, reject) => {
-      const t = db.transaction('lessons', 'readwrite'), store = t.objectStore('lessons');
+      const t = transaction(db, 'lessons', 'readwrite'), store = t.objectStore('lessons');
       let result;
       const request = read(store);
       request.onsuccess = () => {
@@ -81,7 +86,7 @@ const DB = (() => {
   async function putMany(store, objs) {
     const db = await open();
     return new Promise((resolve, reject) => {
-      const t = db.transaction(store, 'readwrite');
+      const t = transaction(db, store, 'readwrite');
       const s = t.objectStore(store);
       for (const o of objs) s.put(o);
       t.oncomplete = () => resolve();
@@ -94,7 +99,7 @@ const DB = (() => {
     const db = await open();
     const names = [...new Set([...Object.keys(put), ...Object.keys(dels)])];
     return new Promise((resolve, reject) => {
-      const t = db.transaction(names, 'readwrite');
+      const t = transaction(db, names, 'readwrite');
       t.oncomplete = () => resolve();
       t.onerror = () => reject(t.error);
       t.onabort = () => reject(t.error || new Error('Not saved'));
@@ -109,7 +114,7 @@ const DB = (() => {
   async function importRecords(studentId, lessons, payments, expectedPayments = []) {
     const db = await open();
     return new Promise((resolve, reject) => {
-      const t = db.transaction(['students', 'lessons', 'payments'], 'readwrite');
+      const t = transaction(db, ['students', 'lessons', 'payments'], 'readwrite');
       const ss = t.objectStore('students'), ls = t.objectStore('lessons'), ps = t.objectStore('payments');
       const currentStudent = ss.get(studentId), currentLessons = ls.getAll(), currentPayments = ps.getAll();
       let problem;
@@ -133,7 +138,7 @@ const DB = (() => {
   async function replaceAll(data) {
     const db = await open();
     return new Promise((resolve, reject) => {
-      const t = db.transaction(STORES, 'readwrite');
+      const t = transaction(db, STORES, 'readwrite');
       t.oncomplete = () => resolve();
       t.onerror = () => reject(t.error);
       t.onabort = () => reject(t.error || new Error('Restore cancelled, nothing changed'));

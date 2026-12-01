@@ -252,6 +252,7 @@
     let html = `<p class="muted">${esc(L.fmtDate(today, { weekday: 'long', day: 'numeric', month: 'long' }))}</p>`;
 
     if (!state.students.length) {
+      if (!Access.active()) return html + '<div class="card empty">Your lessons will appear here after activation.</div>';
       return html + `<div class="card empty">
         <p><b>Welcome!</b> Add your first student to start logging lessons and payments.</p>
         <button class="btn primary" data-act="addStudent">Add a student</button>
@@ -356,9 +357,30 @@
     return html;
   }
 
+  function trialExpiry() {
+    return new Date(Access.device.grant.until).toLocaleString('en-NZ', {
+      dateStyle: 'medium', timeStyle: 'short', timeZone: 'Pacific/Auckland'
+    }) + ' (New Zealand time)';
+  }
+
+  function accessCard() {
+    const device = Access.device;
+    if (!device) return '<div class="card"><h2>Device access</h2><p>Device storage is unavailable. Reopen the app to try again.</p></div>';
+    if (/iphone|ipad|ipod/i.test(navigator.userAgent) && !isStandalone()) {
+      return '<div class="card"><h2>Activate on your Home Screen</h2><p>In Safari, tap Share → Add to Home Screen. Open Lesson Log from its icon to get your installation code.</p></div>';
+    }
+    const end = device.grant ? trialExpiry() : '';
+    return `<div class="card"><h2>Device access</h2>
+      <p>${Access.active() ? 'Your trial ends ' + esc(end) + '.' : end ? 'Your trial ended ' + esc(end) + '. Your records and exports are available.' : 'Send this installation code to the app owner to request one month of use.'}</p>
+      <label class="field">Installation code<input readonly id="deviceCode" value="${esc(device.code.match(/.{4}/g).join('-'))}"></label>
+      <div class="btnrow"><button class="btn" data-act="copyCode">Copy code</button>
+      <button class="btn primary" data-act="checkAccess">Check activation</button></div>
+      <p class="small">After the owner approves this device, tap Check activation while online. You can then use your trial offline.</p></div>`;
+  }
+
   function viewMore() {
     const lb = state.meta.lastBackup;
-    return `
+    return `${accessCard()}
       <div class="card"><h2>Backup</h2>
         <p class="muted small">For a local backup, choose Save to Files → On My iPhone. Keep the JSON file to restore your records.</p>
         <p class="small">Last backup export: <b>${lb ? esc(new Date(lb).toLocaleDateString('en-NZ', { day: 'numeric', month: 'short', year: 'numeric' })) : 'never'}</b></p>
@@ -707,6 +729,18 @@
       String(b.dataset.tab === state.tab || (state.tab === 'student' && b.dataset.tab === 'students'))));
     const v = { today: viewToday, students: viewStudents, more: viewMore, student: () => viewStudent(s) }[state.tab];
     $('#view').innerHTML = v();
+    const locked = !Access.active();
+    const notice = $('#accessNotice');
+    notice.hidden = !locked || state.tab === 'more';
+    notice.innerHTML = locked ? `<b>${Access.device?.grant ? 'Trial ended' : 'Activation required'}</b> · Read-only access.
+      <button class="btn" data-act="access">Device access</button>` : '';
+    if (locked) {
+      const editable = ['addStudent', 'editStudent', 'logLesson', 'logOther', 'addPayment', 'receipt', 'receiptFor',
+        'pasteChat', 'importSheet', 'importChat', 'restore'];
+      for (const b of document.querySelectorAll('#view button')) {
+        if (b.hasAttribute('data-q') || b.hasAttribute('data-confirm') || editable.includes(b.dataset.act)) b.disabled = true;
+      }
+    }
     renderBanner();
   }
 
@@ -730,10 +764,29 @@
     if (t.id === 'backBtn') return go('students');
     if (t.dataset.tab) { state.studentId = null; return go(t.dataset.tab); }
     if (t.dataset.open) { state.studentId = t.dataset.open; return go('student'); }
+    if (!Access.active() && (t.dataset.lesson || t.dataset.payment)) {
+      return toast('Read-only. Your lesson and payment details are shown here.');
+    }
     if (t.dataset.q) return quickLog(student(t.dataset.s), t.dataset.d, t.dataset.q);
     if (t.dataset.lesson) return lessonForm(s, state.lessons.find(l => l.id === t.dataset.lesson));
     if (t.dataset.payment) return paymentForm(s, state.payments.find(p => p.id === t.dataset.payment));
     switch (t.dataset.act) {
+      case 'access': return go('more');
+      case 'copyCode': {
+        const field = $('#deviceCode');
+        try { await navigator.clipboard.writeText(field.value); toast('Installation code copied'); }
+        catch { field.focus(); field.select(); toast('Select Copy to share this code'); }
+        return;
+      }
+      case 'checkAccess': {
+        t.disabled = true;
+        try {
+          const ok = await Access.sync(); render();
+          toast(ok ? 'Trial active on this device' : 'No current activation found. Contact the app owner.');
+        } catch { toast('Could not check activation. Try again when online.'); }
+        finally { t.disabled = false; }
+        return;
+      }
       case 'addStudent': return studentForm();
       case 'editStudent': return studentForm(s);
       case 'logLesson': return lessonForm(s);
@@ -758,14 +811,17 @@
       $('#view').innerHTML = `<div class="card">Storage is not available. If you are in a private browsing window, open the app normally.</div>`;
       return;
     }
+    await Access.load().catch(() => {});
     render();
-    const refresh = () => { if (!document.hidden) load().then(render).catch(() => toast('Could not refresh records.')); };
+    const refresh = () => { if (!document.hidden) Promise.all([load(), Access.load().catch(() => {})]).then(render).catch(() => toast('Could not refresh records.')); };
     document.addEventListener('visibilitychange', refresh);
     window.addEventListener('pageshow', refresh);
     let lastDay = L.todayISO();
+    let lastAccess = Access.active();
     setInterval(() => {
       const day = L.todayISO();
-      if (day !== lastDay) { lastDay = day; refresh(); }
+      const active = Access.active();
+      if (day !== lastDay || active !== lastAccess) { lastDay = day; lastAccess = active; refresh(); }
     }, 30000);
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   })();
