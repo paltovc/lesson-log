@@ -147,9 +147,13 @@
       const paidOn = iPaidOn >= 0 ? parseDate(r[iPaidOn], order) : null;
       const flag = String(r[iPaid] || '').trim().toLowerCase();
       const unpaid = /^(no|n|false|0|unpaid|not paid)$/.test(flag);
-      if (rawAmt && Number.isFinite(amt) && amt > 0 && paidOn && !unpaid) {
-        payments.push({ date: paidOn, amount: amt });
-      } else if (rawAmt || (r[iPaidOn] || '').trim() || (flag && !unpaid)) {
+      const rawPaidOn = String(r[iPaidOn] || '').trim();
+      // A timesheet writes the transfer amount on one row only; the other lessons it covered just say
+      // "Yes" and the date paid. Those rows are lessons, already covered by that transfer.
+      if (rawAmt) {
+        if (Number.isFinite(amt) && amt > 0 && paidOn && !unpaid) payments.push({ date: paidOn, amount: amt });
+        else { issues.push({ row: i + 1, date: d }); continue; }
+      } else if ((rawPaidOn && !paidOn) || (unpaid && rawPaidOn) || (flag && !unpaid && !rawPaidOn)) {
         issues.push({ row: i + 1, date: d });
         continue;
       }

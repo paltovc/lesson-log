@@ -47,3 +47,11 @@ test('restore rejects broken relationships, duplicates and impossible dates befo
   assert.match(L.validateBackup({ ...file, data: { ...data, payments: [{ ...payment, studentId: 'other' }] } }), /matching student/);
   assert.match(L.validateBackup({ ...file, data: { ...data, lessons: [{ ...lesson, date: '2026-02-30' }] } }), /invalid date/);
 });
+
+test('timesheet rows that only say "Yes" and the date paid are lessons covered by that transfer', () => {
+  const csv = 'Date,Paid,Date paid,Amount\n11/06/26,Yes,13/06/26,150\n15/06/26,Yes,13/06/26,\n18/06/26,Yes,13/06/26,\n31/08/26,,,';
+  const r = L.parseTimesheet(csv);
+  assert.equal(r.lessons.length, 4);
+  assert.deepEqual(r.payments, [{ date: '2026-06-13', amount: 150 }]);
+  assert.deepEqual(r.issues, []);
+});
